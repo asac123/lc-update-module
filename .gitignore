@@ -1,0 +1,4 @@
+*.dylib
+*.framework/
+*.framework.zip
+.DS_Store
