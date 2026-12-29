@@ -15,8 +15,9 @@ static const CGFloat kLCTEdgeInset = 8;   // 贴边留白
 @interface LCTFloatWindow : UIWindow @end
 @implementation LCTFloatWindow
 - (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e {
-    for (UIView *v in self.subviews) if (CGRectContainsPoint(v.frame, p)) return YES;
-    return NO; // 其余区域透传，不挡 App 操作
+    for (UIView *v in self.subviews)
+        if (!v.hidden && v.alpha > 0.01 && CGRectContainsPoint(v.frame, p)) return YES;
+    return NO; // 其余区域透传，不挡 App 操作（隐藏的侧边菜单遮罩不挡触摸）
 }
 @end
 
@@ -43,6 +44,14 @@ static const CGFloat kLCTEdgeInset = 8;   // 贴边留白
     NSInteger _badgeCount;
     BOOL _dragged;          // 本次触摸拖动过 -> 松手不算点击
     CGPoint _panStart;
+    UIView *_dimView;       // 侧边菜单遮罩（点按关闭）
+    UIView *_drawer;        // 侧边展开菜单
+    NSArray<UIButton *> *_drawerButtons;
+    UILabel *_drawerBadge;  // 菜单「IPA 更新」项的可更新数
+    BOOL _drawerOpen;
+    BOOL _hiddenForAlert; // 因顶层弹窗临时隐藏，弹窗消失后恢复
+    BOOL _drawerAnimating;
+    BOOL _drawerFromLeft;   // 从胶囊所在一侧滑出
 }
 + (instancetype)shared {
     static LCTFloatingButton *s; static dispatch_once_t t;
@@ -144,9 +153,17 @@ static const CGFloat kLCTEdgeInset = 8;   // 贴边留白
     }
 }
 
+// 顶层已是弹窗（LC 安装确认/模组弹窗）时胶囊必须让开，别盖住确认界面
+- (BOOL)topIsAlert {
+    return [LCTTopViewController() isKindOfClass:UIAlertController.class];
+}
 - (void)install {
-    if (LCTIsGuestContext()) { _window.hidden = YES; [_speedTimer invalidate]; _speedTimer = nil; return; } // 客程序里不显示
-    if (_window) { _window.hidden = NO; [self startSpeedTimer]; return; }
+    if (LCTIsGuestContext()) { [self closeDrawerAnimated:NO completion:nil]; _window.hidden = YES; [_speedTimer invalidate]; _speedTimer = nil; return; } // 客程序里不显示
+    if (_window) {
+        _hiddenForAlert = [self topIsAlert];
+        _window.hidden = _hiddenForAlert;
+        [self startSpeedTimer]; return;
+    }
     UIWindowScene *scene = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
         if ([s isKindOfClass:UIWindowScene.class]) { scene = (UIWindowScene *)s; break; }
@@ -289,8 +306,11 @@ static NSString *LCTFormatSpeed(double bytesPerSec) {
     // 单任务同进程切到客程序前台时没有 DidBecomeActive 通知，
     // 靠这 1 秒 tick 把胶囊藏起来，回宿主界面再露出来，
     // 免得悬浮窗盖在客程序上（客程序里不装按钮的规矩）。
-    if (LCTIsGuestContext()) { _window.hidden = YES; return; }
-    if (_window.hidden) _window.hidden = NO;
+    if (LCTIsGuestContext()) { [self closeDrawerAnimated:NO completion:nil]; _window.hidden = YES; return; }
+    // 轮询兜底：顶层弹窗出现就藏胶囊，消失就恢复（syncVisibility 同理）
+    _hiddenForAlert = [self topIsAlert];
+    _window.hidden = _hiddenForAlert;
+    if (_hiddenForAlert) return;
     if (![self speedEnabled]) return;
     unsigned long long inB = 0, outB = 0;
     [self readInterfaceBytesIn:&inB out:&outB];
@@ -323,10 +343,38 @@ static NSString *LCTFormatSpeed(double bytesPerSec) {
     _speedTimer.tolerance = 0.2; // 容忍合并唤醒，省电
 }
 - (void)syncVisibility {
-    if (_window) _window.hidden = LCTIsGuestContext();
+    if (!_window) return;
+    BOOL guest = LCTIsGuestContext();
+    if (guest) [self closeDrawerAnimated:NO completion:nil];
+    // 顶层是弹窗（LC 安装确认等）时隐藏胶囊窗，弹窗消失后下轮轮询恢复
+    _hiddenForAlert = !guest && [self topIsAlert];
+    _window.hidden = guest || _hiddenForAlert;
+    if (guest || _hiddenForAlert || !_button) return;
+    if (_drawerOpen && !_drawerAnimating) { // 旋转/分屏后侧边栏贴回边缘
+        CGRect wb = _window.bounds;
+        CGFloat w = [self drawerWidth];
+        _dimView.frame = wb;
+        _drawer.frame = CGRectMake(_drawerFromLeft ? 0 : wb.size.width - w,
+                                   0, w, wb.size.height);
+        [self layoutDrawerContent];
+    }
+    // 旋转/分屏后胶囊可能落到屏外，顺手钳回可见区
+    CGRect b = _window.bounds;
+    if (b.size.width > 0 && b.size.height > 0) {
+        CGFloat halfW = _button.bounds.size.width / 2;
+        CGPoint c = _button.center;
+        c.x = MIN(MAX(c.x, halfW + 2), MAX(b.size.width - halfW - 2, halfW + 2));
+        c.y = MIN(MAX(c.y, 40), MAX(b.size.height - 40, 40));
+        if (!CGPointEqualToPoint(c, _button.center)) _button.center = c;
+    }
+    // 客程序期间定时器可能已被停掉（install 客程序分支/进后台），
+    // 回宿主露面时补启动，否则网速冻结、1 秒显隐 tick 也没了。
+    if ([self speedEnabled] && !_speedTimer) [self startSpeedTimer];
 }
 - (void)appDidBecomeActive {
-    if (_window && !_window.hidden) [self startSpeedTimer];
+    // 不看 hidden：客程序前台时 tick 自己会藏窗；若因 hidden 跳过启动，
+    // 之后切回宿主（同进程无通知）网速定时器就再也起不来了。
+    if (_window) [self startSpeedTimer];
 }
 - (void)appWillResignActive {
     [_speedTimer invalidate];
@@ -340,6 +388,7 @@ static NSString *LCTFormatSpeed(double bytesPerSec) {
     _button.accessibilityLabel = count > 0
         ? [NSString stringWithFormat:@"IPA 更新，%ld 个可更新", (long)count]
         : @"IPA 更新";
+    if (_drawerOpen) [self layoutDrawerContent]; // 菜单开着时角标跟上
     [self applyAppearanceAnimated:changed];
 }
 - (void)pressDown {
@@ -354,7 +403,215 @@ static NSString *LCTFormatSpeed(double bytesPerSec) {
 }
 - (void)tap {
     if (_dragged) return; // 刚拖完松手触发的 TouchUpInside 不是点击
-    LCTShowIPAUpdates();
+    if (_drawerOpen) [self closeDrawerAnimated:YES completion:nil];
+    else [self openDrawer];
+}
+
+// ---------- 侧边展开菜单 ----------
+// 点胶囊从胶囊所在一侧滑出；入口与原更新页操作区一一对应，不增删功能。
+- (void)buildDrawerIfNeeded {
+    if (_drawer) return;
+    _dimView = [[UIView alloc] initWithFrame:_window.bounds];
+    _dimView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.38];
+    _dimView.alpha = 0;
+    _dimView.hidden = YES;
+    [_dimView addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dimTapped)]];
+    [_window addSubview:_dimView];
+
+    _drawer = [[UIView alloc] initWithFrame:CGRectZero];
+    _drawer.hidden = YES;
+    _drawer.layer.shadowColor = UIColor.blackColor.CGColor;
+    _drawer.layer.shadowOpacity = 0.35;
+    _drawer.layer.shadowRadius = 18;
+    _drawer.layer.shadowOffset = CGSizeMake(0, 0);
+    [_window addSubview:_drawer];
+
+    UIBlurEffect *blur = [UIBlurEffect
+        effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:blur];
+    glass.tag = 100;
+    glass.clipsToBounds = YES;
+    [_drawer addSubview:glass];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectZero];
+    title.tag = 101;
+    title.text = @"IPA 更新";
+    title.font = [UIFont boldSystemFontOfSize:22];
+    title.textColor = UIColor.whiteColor;
+    [_drawer addSubview:title];
+
+    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectZero];
+    sub.tag = 102;
+    sub.text = [NSString stringWithFormat:@"模组版本 %@", LCT_VERSION];
+    sub.font = [UIFont systemFontOfSize:13];
+    sub.textColor = [UIColor.whiteColor colorWithAlphaComponent:0.65];
+    [_drawer addSubview:sub];
+
+    NSArray<NSString *> *titles = @[@"IPA 更新", @"检查更新", @"已装应用",
+        @"源 / GitHub 绑定管理", @"下载管理", @"更新历史", @"模组更新",
+        @"自动检查设置"];
+    NSArray<NSString *> *icons = @[@"arrow.triangle.2.circlepath",
+        @"arrow.clockwise", @"iphone", @"link", @"arrow.down.circle",
+        @"clock.arrow.circlepath", @"sparkles", @"gearshape"];
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
+        configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.tag = (NSInteger)i; // tag 即 LCTShowIPAUpdatesAction 的动作号
+        b.backgroundColor = [UIColor.whiteColor colorWithAlphaComponent:0.09];
+        b.layer.cornerRadius = 13;
+        b.tintColor = UIColor.whiteColor;
+        [b setTitle:titles[i] forState:UIControlStateNormal];
+        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
+        UIImage *img = [UIImage systemImageNamed:icons[i] withConfiguration:cfg];
+        if (img) [b setImage:img forState:UIControlStateNormal];
+        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        // 未用 UIButtonConfiguration，旧内边距在 iOS 27 仍生效且外观可控
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        b.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 12);
+        b.imageEdgeInsets = UIEdgeInsetsMake(0, 0, 0, 12);
+        b.titleEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 0);
+#pragma clang diagnostic pop
+        b.accessibilityLabel = titles[i];
+        [b addTarget:self action:@selector(drawerItemTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [_drawer addSubview:b];
+        [buttons addObject:b];
+    }
+    _drawerButtons = buttons;
+
+    _drawerBadge = [[UILabel alloc] initWithFrame:CGRectZero];
+    _drawerBadge.font = [UIFont boldSystemFontOfSize:13];
+    _drawerBadge.textColor = UIColor.whiteColor;
+    _drawerBadge.backgroundColor = UIColor.systemRedColor;
+    _drawerBadge.textAlignment = NSTextAlignmentCenter;
+    _drawerBadge.clipsToBounds = YES;
+    _drawerBadge.hidden = YES;
+    [_drawer addSubview:_drawerBadge];
+
+    // 向滑出方向反向滑动关闭
+    for (NSNumber *dir in @[@(UISwipeGestureRecognizerDirectionLeft),
+                            @(UISwipeGestureRecognizerDirectionRight)]) {
+        UISwipeGestureRecognizer *sw = [[UISwipeGestureRecognizer alloc]
+            initWithTarget:self action:@selector(drawerSwiped:)];
+        sw.direction = (UISwipeGestureRecognizerDirection)dir.unsignedIntegerValue;
+        [_drawer addGestureRecognizer:sw];
+    }
+}
+- (CGFloat)drawerWidth {
+    return MIN(288, _window.bounds.size.width * 0.8);
+}
+- (void)layoutDrawerContent {
+    CGFloat w = _drawer.bounds.size.width, h = _drawer.bounds.size.height;
+    UIView *glass = [_drawer viewWithTag:100];
+    glass.frame = _drawer.bounds;
+    // 只圆内侧两角，贴边一侧保持直角
+    glass.layer.cornerRadius = 22;
+    glass.layer.maskedCorners = _drawerFromLeft
+        ? (kCALayerMaxXMinYCorner | kCALayerMaxXMaxYCorner)
+        : (kCALayerMinXMinYCorner | kCALayerMinXMaxYCorner);
+    BOOL compact = h < 620; // 横屏/小屏压缩间距，8 个入口一屏放得下
+    CGFloat top = compact ? 20 : MAX(_window.safeAreaInsets.top, 44) + 28;
+    [_drawer viewWithTag:101].frame = CGRectMake(22, top, w - 44, 30);
+    [_drawer viewWithTag:102].frame = CGRectMake(22, top + 32, w - 44, 18);
+    CGFloat itemH = compact ? 40 : 52;
+    CGFloat y = top + (compact ? 58 : 72);
+    for (UIButton *b in _drawerButtons) {
+        b.frame = CGRectMake(16, y, w - 32, itemH);
+        y += itemH + (compact ? 5 : 8);
+    }
+    if (_drawerButtons.count && _badgeCount > 0) {
+        _drawerBadge.text = _badgeCount > 99 ? @"99+" : @(_badgeCount).stringValue;
+        [_drawerBadge sizeToFit];
+        CGFloat bw = MAX(_drawerBadge.bounds.size.width + 14, 24);
+        CGRect first = _drawerButtons[0].frame;
+        _drawerBadge.frame = CGRectMake(CGRectGetMaxX(first) - bw - 12,
+            CGRectGetMidY(first) - 11, bw, 22);
+        _drawerBadge.layer.cornerRadius = 11;
+        _drawerBadge.hidden = NO;
+    } else {
+        _drawerBadge.hidden = YES;
+    }
+}
+- (void)openDrawer {
+    if (_drawerAnimating || LCTIsGuestContext()) return;
+    [self buildDrawerIfNeeded];
+    CGRect b = _window.bounds;
+    _drawerFromLeft = _button.center.x < b.size.width / 2;
+    CGFloat w = [self drawerWidth];
+    _dimView.frame = b;
+    _dimView.hidden = NO;
+    _drawer.hidden = NO;
+    _drawer.frame = CGRectMake(_drawerFromLeft ? -w : b.size.width, 0, w, b.size.height);
+    [self layoutDrawerContent];
+    [_window bringSubviewToFront:_dimView];
+    [_window bringSubviewToFront:_drawer];
+    _drawerOpen = YES;
+    _drawerAnimating = YES;
+    [UIView animateWithDuration:0.34 delay:0
+        usingSpringWithDamping:0.88 initialSpringVelocity:0
+        options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self->_dimView.alpha = 1;
+        CGRect f = self->_drawer.frame;
+        f.origin.x = self->_drawerFromLeft ? 0 : b.size.width - w;
+        self->_drawer.frame = f;
+    } completion:^(BOOL finished) {
+        self->_drawerAnimating = NO;
+    }];
+}
+- (void)closeDrawerAnimated:(BOOL)animated completion:(void (^)(void))completion {
+    if (!_drawer || (!_drawerOpen && _drawer.hidden)) {
+        if (completion) completion();
+        return;
+    }
+    _drawerOpen = NO;
+    CGRect b = _window.bounds;
+    CGFloat w = _drawer.bounds.size.width;
+    __block BOOL doneCalled = NO; // 动画被打断时 completion 只跑一次
+    void (^done)(void) = ^{
+        if (doneCalled) return;
+        doneCalled = YES;
+        self->_dimView.hidden = YES;
+        self->_dimView.alpha = 0;
+        self->_drawer.hidden = YES;
+        self->_drawerAnimating = NO;
+        if (completion) completion();
+    };
+    if (!animated) {
+        CGRect f = _drawer.frame;
+        f.origin.x = _drawerFromLeft ? -w : b.size.width;
+        _drawer.frame = f;
+        done();
+        return;
+    }
+    _drawerAnimating = YES;
+    [UIView animateWithDuration:0.28 delay:0
+        options:UIViewAnimationOptionCurveEaseIn animations:^{
+        self->_dimView.alpha = 0;
+        CGRect f = self->_drawer.frame;
+        f.origin.x = self->_drawerFromLeft ? -w : b.size.width;
+        self->_drawer.frame = f;
+    } completion:^(BOOL finished) { done(); }];
+}
+- (void)dimTapped {
+    [self closeDrawerAnimated:YES completion:nil];
+}
+- (void)drawerSwiped:(UISwipeGestureRecognizer *)g {
+    BOOL closing = _drawerFromLeft
+        ? g.direction == UISwipeGestureRecognizerDirectionLeft
+        : g.direction == UISwipeGestureRecognizerDirectionRight;
+    if (closing) [self closeDrawerAnimated:YES completion:nil];
+}
+- (void)drawerItemTapped:(UIButton *)b {
+    NSInteger action = b.tag;
+    // 先收起菜单再打开页面，避免侧边栏盖在更新页上
+    [self closeDrawerAnimated:YES completion:^{
+        LCTShowIPAUpdatesAction(action);
+    }];
 }
 - (void)pan:(UIPanGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) {

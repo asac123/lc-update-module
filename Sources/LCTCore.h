@@ -6,7 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 // 模组自身版本（发新版时改这里，build.sh 会同步进 framework Info.plist，
 // 线上 module.json 的 version 必须与此一致或更高才会触发自更新提示）
-#define LCT_VERSION @"1.2.9"
+#define LCT_VERSION @"1.3.0"
 
 // 日志：NSLog + 文件（Documents/LCTweak.log），方便排查
 void LCTLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1,2);
@@ -25,9 +25,12 @@ void LCTLog(NSString *fmt, ...) NS_FORMAT_FUNCTION(1,2);
 UIViewController * _Nullable LCTTopViewController(void);
 void LCTShowAlert(NSString *title, NSString *msg);
 
-// 唯一入口：悬浮按钮点击直接打开「IPA 更新」列表页
+// 唯一入口：悬浮胶囊点击滑出侧边菜单，菜单项再打开「IPA 更新」列表页
 // （可更新项 / 检查更新 / 源管理 / 自动检查设置都在这一页）
 void LCTShowIPAUpdates(void);
+// 侧边菜单动作：0 IPA更新 1 检查更新 2 已装应用 3 源/GitHub绑定
+// 4 下载管理 5 更新历史 6 模组更新 7 自动检查设置
+void LCTShowIPAUpdatesAction(NSInteger action);
 // 加载时调用：按开关+间隔自动检查，有更新弹窗
 void LCTStartAutoUpdateCheck(void);
 // 设置变更（开关/间隔）后调用：重排定时器，立即生效不用重启 LC

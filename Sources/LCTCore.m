@@ -14,9 +14,16 @@ void LCTLog(NSString *fmt, ...) {
         NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
         if ([attrs[NSFileSize] unsignedLongLongValue] > 1 << 20) {
             NSData *tail = [NSData dataWithContentsOfFile:path];
-            if (tail.length > (512 << 10))
-                [[tail subdataWithRange:NSMakeRange(tail.length - (512 << 10), 512 << 10)]
+            if (tail.length > (512 << 10)) {
+                // 截断点对齐到下一行行首：任意字节切会劈开 UTF-8 多字节
+                // 字符，日志文件开头变成乱码/非法编码。
+                NSUInteger start = tail.length - (512 << 10);
+                const unsigned char *b = tail.bytes;
+                while (start < tail.length && b[start] != '\n') start++;
+                if (start < tail.length) start++; // 跳过换行本身
+                [[tail subdataWithRange:NSMakeRange(start, tail.length - start)]
                     writeToFile:path atomically:YES];
+            }
         }
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
         if (!fh) { [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
@@ -32,12 +39,31 @@ BOOL LCTIsGuestContext(void) {
     if ([path containsString:@"/Documents/Applications/"] ||
         [path containsString:@"/LiveContainer/Applications/"]) return YES;
     SEL sel = NSSelectorFromString(@"guestAppInfo");
+    @try {
     if ([NSUserDefaults respondsToSelector:sel]) {
+        // 反射前验签名：只认返回对象的方法，LC 改签名时降级只用路径判定
+        NSMethodSignature *sig = [NSUserDefaults methodSignatureForSelector:sel];
+        const char *ret = sig ? sig.methodReturnType : NULL;
+        if (!ret || ret[0] != '@') return NO;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         id info = [NSUserDefaults performSelector:sel];
 #pragma clang diagnostic pop
-        if ([info isKindOfClass:NSDictionary.class] && [info count]) return YES;
+        if (![info isKindOfClass:NSDictionary.class]) return NO;
+        if ([info count]) {
+            // LC 3.8.18 起，UIAddOns 插件注入 LC 自身时 guestAppInfo 只带
+            // LCTweakFolder=UIAddOns，这仍是宿主界面，不能当客程序拦截。
+            NSMutableDictionary *rest = [info mutableCopy];
+            [rest removeObjectForKey:@"LCTweakFolder"];
+            if ([rest count]) return YES;
+        }
+    }
+    } @catch (NSException *e) {
+        // 反射异常降级：只用上面的路径判定（已查过，未命中），绝不崩宿主
+        static BOOL logged = NO;
+        if (!logged) { logged = YES;
+            LCTLog(@"guestAppInfo threw %@: %@ (path-only guest check)",
+                   e.name, e.reason); }
     }
     return NO;
 }
@@ -99,6 +125,11 @@ UIViewController *LCTTopViewController(void) {
 
 static void LCTShowAlertRetry(NSString *title, NSString *msg, int retries) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        // 入口+每次重试都查客程序：重试等待期间切到客程序就丢弃，
+        // 弹窗绝不能出现在客程序界面上。
+        if (LCTIsGuestContext()) {
+            LCTLog(@"alert dropped (guest context): %@", title); return;
+        }
         UIViewController *top = LCTTopViewController();
         if (!top) { LCTLog(@"alert dropped (no top VC): %@", title); return; }
         if ([top isKindOfClass:UIAlertController.class]) {
@@ -114,5 +145,10 @@ static void LCTShowAlertRetry(NSString *title, NSString *msg, int retries) {
         [top presentViewController:a animated:YES completion:nil];
     });
 }
-void LCTShowAlert(NSString *title, NSString *msg) { LCTShowAlertRetry(title, msg, 0); }
+void LCTShowAlert(NSString *title, NSString *msg) {
+    if (LCTIsGuestContext()) {
+        LCTLog(@"alert dropped (guest context): %@", title); return;
+    }
+    LCTShowAlertRetry(title, msg, 0);
+}
 
