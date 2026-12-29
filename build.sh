@@ -1,8 +1,8 @@
 #!/bin/bash
 # 编译 LCTweakTemplate 并打包成单个 .framework（arm64 iOS，无需 Mac，用 xtool 的 Darwin SDK）
-# 为什么 framework：LC 全局 Tweaks 只有 1 个条目时 TweakLoader 跳过加载
-# （TweakLoader.dylib 自己占一个）；.framework 是一个目录条目，
-# 加上 TweakLoader 共 2 个，导入一个就能生效，不用再凑第二个 dylib。
+# 新版 TweakLoader 已无「第二个条目」要求：单个 dylib/framework
+# 放进 Tweaks 或 Tweaks/UIAddOns 即可加载，不用再凑第二个条目。
+# framework 打包保留作兼容旧版/导入习惯，裸 dylib 同样可直接导入。
 # 改名：改 OUTPUT 即可
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -33,7 +33,7 @@ echo "version: $VERSION"
   -fobjc-arc -O2 -shared -fuse-ld="$LD" \
   -Wl,-platform_version,ios,${MIN_IOS},27.1 \
   -Wl,-install_name,@rpath/${NAME}.framework/${NAME} \
-  -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore \
+  -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lz \
   -o "$OUTPUT" "${SOURCES[@]}"
 
 echo "built: $OUTPUT"
@@ -72,7 +72,7 @@ cat > "$FW/Info.plist" <<EOF
 </plist>
 EOF
 
-ZIP_OUT="${ZIP_OUT:-./${NAME}.framework.zip}"
+ZIP_OUT="${ZIP_OUT:-$HOME/workspace/your_files/${NAME}.framework.zip}"
 mkdir -p "$(dirname "$ZIP_OUT")"
 rm -f "$ZIP_OUT"
 zip -r -q "$ZIP_OUT" "$FW"
